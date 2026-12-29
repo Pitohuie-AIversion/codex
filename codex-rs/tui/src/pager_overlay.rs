@@ -1,19 +1,37 @@
+//! Static pager overlays and standalone transcript adapters.
+//!
+//! Static content retains its generic pager. Transcript previews share the main conversation
+//! viewport, including its scrolling, selection, search and bounded text layouts.
+
+mod scrolling;
+mod transcript;
+pub(crate) use transcript::DotPanel;
+
+pub(crate) use transcript::TranscriptOverlay;
+
+#[cfg(test)]
+#[path = "pager_overlay/transcript_tests.rs"]
+mod transcript_tests;
+
 use std::io::Result;
 use std::sync::Arc;
-use std::time::Duration;
 
+use crate::chatwidget::ActiveCellTranscriptKey;
 use crate::history_cell::HistoryCell;
-use crate::render::line_utils::push_owned_lines;
+use crate::key_hint;
+use crate::key_hint::KeyBinding;
+use crate::key_hint::KeyBindingListExt;
+use crate::key_hint::ShortcutHint;
+use crate::keymap::PagerKeymap;
+use crate::render::renderable::Renderable;
+use crate::terminal_hyperlinks::HyperlinkLine;
 use crate::tui;
 use crate::tui::TuiEvent;
 use crossterm::event::KeyCode;
 use crossterm::event::KeyEvent;
-use crossterm::event::KeyEventKind;
 use ratatui::buffer::Buffer;
+use ratatui::buffer::Cell;
 use ratatui::layout::Rect;
-use ratatui::style::Color;
-use ratatui::style::Style;
-use ratatui::style::Styled;
 use ratatui::style::Stylize;
 use ratatui::text::Line;
 use ratatui::text::Span;
@@ -21,138 +39,232 @@ use ratatui::text::Text;
 use ratatui::widgets::Clear;
 use ratatui::widgets::Paragraph;
 use ratatui::widgets::Widget;
-use ratatui::widgets::WidgetRef;
+use ratatui::widgets::Wrap;
+use scrolling::render_offset_content;
 
 pub(crate) enum Overlay {
     Transcript(TranscriptOverlay),
     Static(StaticOverlay),
+    Analytics(Box<crate::analytics::AnalyticsView>),
 }
 
 impl Overlay {
-    pub(crate) fn new_transcript(cells: Vec<Arc<dyn HistoryCell>>) -> Self {
-        Self::Transcript(TranscriptOverlay::new(cells))
+    /// The transcript currently receiving input, if any.
+    pub(crate) fn input_transcript(&self) -> Option<&TranscriptOverlay> {
+        match self {
+            Self::Transcript(view) if view.dot_composer_focused() => None,
+            Self::Transcript(view) => Some(view),
+            _ => None,
+        }
     }
 
-    pub(crate) fn new_static_with_title(lines: Vec<Line<'static>>, title: String) -> Self {
-        Self::Static(StaticOverlay::with_title(lines, title))
+    pub(crate) fn new_transcript(
+        cells: Vec<Arc<dyn HistoryCell>>,
+        keymap: PagerKeymap,
+        copy_on_select: bool,
+        mouse_scroll_speed: f64,
+        bidi_layout: bool,
+    ) -> Self {
+        let mut overlay = TranscriptOverlay::new(cells, keymap);
+        overlay.view.bidi_layout = bidi_layout;
+        overlay.view.copy_on_select = copy_on_select;
+        overlay.view.mouse_scroll_speed = mouse_scroll_speed;
+        Self::Transcript(overlay)
+    }
+
+    pub(crate) fn with_copy_on_select_clear_selection(mut self, enabled: bool) -> Self {
+        if let Self::Transcript(overlay) = &mut self {
+            overlay.view.copy_on_select_clear_selection = enabled;
+        }
+        self
+    }
+
+    pub(crate) fn new_static_with_lines(
+        lines: Vec<Line<'static>>,
+        title: String,
+        keymap: PagerKeymap,
+    ) -> Self {
+        Self::Static(StaticOverlay::with_title(lines, title, keymap))
+    }
+
+    pub(crate) fn new_static_with_renderables(
+        renderables: Vec<Box<dyn Renderable>>,
+        title: String,
+        keymap: PagerKeymap,
+    ) -> Self {
+        Self::Static(StaticOverlay::with_renderables(renderables, title, keymap))
     }
 
     pub(crate) fn handle_event(&mut self, tui: &mut tui::Tui, event: TuiEvent) -> Result<()> {
-        match self {
-            Overlay::Transcript(o) => o.handle_event(tui, event),
+        let mouse_capture = match self {
+            Overlay::Transcript(_) | Overlay::Analytics(_) => tui::MouseCapture::Enabled,
+            Overlay::Static(_) => tui::MouseCapture::Disabled,
+        };
+        tui.set_mouse_capture(mouse_capture)?;
+        let result = match self {
+            Overlay::Transcript(o) => o.handle_event(tui, event).map(drop),
             Overlay::Static(o) => o.handle_event(tui, event),
+            Overlay::Analytics(o) => o.handle_event(tui, event),
+        };
+        if result.is_err() || self.is_done() {
+            let restore = tui.set_mouse_capture(tui::MouseCapture::Inherit);
+            return result.and(restore);
         }
+        result
     }
 
     pub(crate) fn is_done(&self) -> bool {
         match self {
             Overlay::Transcript(o) => o.is_done(),
             Overlay::Static(o) => o.is_done(),
+            Overlay::Analytics(o) => o.is_done,
         }
     }
 }
 
-// Common pager navigation hints rendered on the first line
-const PAGER_KEY_HINTS: &[(&str, &str)] = &[
-    ("↑/↓", "scroll"),
-    ("PgUp/PgDn", "page"),
-    ("Home/End", "jump"),
-];
+fn first_or_empty(
+    keymap: &PagerKeymap,
+    action: &'static str,
+    bindings: &[KeyBinding],
+) -> Vec<ShortcutHint> {
+    keymap.primary_hint(action, bindings).into_iter().collect()
+}
 
-// Render a single line of key hints from (key, description) pairs.
-fn render_key_hints(area: Rect, buf: &mut Buffer, pairs: &[(&str, &str)]) {
-    let key_hint_style = Style::default().fg(Color::Cyan);
+// Render a single line of key hints from (key(s), description) pairs.
+fn render_key_hints(area: Rect, buf: &mut Buffer, pairs: &[(Vec<ShortcutHint>, &str)]) {
     let mut spans: Vec<Span<'static>> = vec![" ".into()];
     let mut first = true;
-    for (key, desc) in pairs {
+    for (keys, desc) in pairs {
         if !first {
-            spans.push("   ".into());
+            spans.push(" · ".dim());
         }
-        spans.push(Span::from(key.to_string()).set_style(key_hint_style));
+        for (i, key) in keys.iter().enumerate() {
+            if i > 0 {
+                spans.extend(crate::key_hint::key_label_spans("/"));
+            }
+            spans.extend(key.spans());
+        }
         spans.push(" ".into());
         spans.push(Span::from(desc.to_string()));
         first = false;
     }
-    Paragraph::new(vec![Line::from(spans).dim()]).render_ref(area, buf);
+    Paragraph::new(vec![Line::from(spans).dim()]).render(area, buf);
+}
+
+fn render_navigation_hints(area: Rect, buf: &mut Buffer, keymap: &PagerKeymap) {
+    let actions = [
+        ("scroll_up", &keymap.scroll_up),
+        ("scroll_down", &keymap.scroll_down),
+        ("page_up", &keymap.page_up),
+        ("page_down", &keymap.page_down),
+        ("jump_top", &keymap.jump_top),
+        ("jump_bottom", &keymap.jump_bottom),
+    ];
+    const ACTIONS_PER_HINT: usize = 2;
+    let (action_groups, _) = actions.as_chunks::<ACTIONS_PER_HINT>();
+    let hints = action_groups
+        .iter()
+        .zip(["to scroll", "to page", "to jump"])
+        .map(|(actions, description)| {
+            (
+                actions
+                    .iter()
+                    .filter_map(|(action, bindings)| keymap.primary_hint(action, bindings))
+                    .collect(),
+                description,
+            )
+        })
+        .collect::<Vec<_>>();
+    render_key_hints(area, buf, &hints);
 }
 
 /// Generic widget for rendering a pager view.
 struct PagerView {
-    texts: Vec<Text<'static>>,
+    renderables: Vec<Box<dyn Renderable>>,
     scroll_offset: usize,
     title: String,
-    wrap_cache: Option<WrapCache>,
+    keymap: PagerKeymap,
     last_content_height: Option<usize>,
-    /// If set, on next render ensure this chunk is visible.
-    pending_scroll_chunk: Option<usize>,
 }
 
 impl PagerView {
-    fn new(texts: Vec<Text<'static>>, title: String, scroll_offset: usize) -> Self {
+    fn new(
+        renderables: Vec<Box<dyn Renderable>>,
+        title: String,
+        scroll_offset: usize,
+        keymap: PagerKeymap,
+    ) -> Self {
         Self {
-            texts,
+            renderables,
             scroll_offset,
             title,
-            wrap_cache: None,
+            keymap,
             last_content_height: None,
-            pending_scroll_chunk: None,
         }
+    }
+
+    fn content_height(&self, width: u16) -> usize {
+        self.renderables
+            .iter()
+            .map(|c| c.desired_height(width) as usize)
+            .sum()
     }
 
     fn render(&mut self, area: Rect, buf: &mut Buffer) {
         Clear.render(area, buf);
         self.render_header(area, buf);
-        let content_area = self.scroll_area(area);
+        let content_area = self.content_area(area);
         self.update_last_content_height(content_area.height);
-        self.ensure_wrapped(content_area.width);
-        // If there is a pending request to scroll a specific chunk into view,
-        // satisfy it now that wrapping is up to date for this width.
-        if let (Some(idx), Some(cache)) =
-            (self.pending_scroll_chunk.take(), self.wrap_cache.as_ref())
-            && let Some(range) = cache.chunk_ranges.get(idx).cloned()
-        {
-            self.ensure_range_visible(range, content_area.height as usize, cache.wrapped.len());
-        }
-        // Compute page bounds without holding an immutable borrow on cache while mutating self
-        let wrapped_len = self
-            .wrap_cache
-            .as_ref()
-            .map(|c| c.wrapped.len())
-            .unwrap_or(0);
+        let content_height = self.content_height(content_area.width);
         self.scroll_offset = self
             .scroll_offset
-            .min(wrapped_len.saturating_sub(content_area.height as usize));
-        let start = self.scroll_offset;
-        let end = (start + content_area.height as usize).min(wrapped_len);
+            .min(content_height.saturating_sub(content_area.height as usize));
 
-        let wrapped = self.cached();
-        let page = &wrapped[start..end];
-        self.render_content_page_prepared(content_area, buf, page);
-        self.render_bottom_bar(area, content_area, buf, wrapped);
+        self.render_content(content_area, buf);
+
+        self.render_bottom_bar(area, content_area, buf, content_height);
     }
 
     fn render_header(&self, area: Rect, buf: &mut Buffer) {
         Span::from("/ ".repeat(area.width as usize / 2))
             .dim()
-            .render_ref(area, buf);
+            .render(area, buf);
         let header = format!("/ {}", self.title);
-        header.dim().render_ref(area, buf);
+        header.dim().render(area, buf);
     }
 
-    // Removed unused render_content_page (replaced by render_content_page_prepared)
+    fn render_content(&self, area: Rect, buf: &mut Buffer) {
+        let mut y = -(self.scroll_offset as isize);
+        let mut drawn_bottom = area.y;
+        for renderable in &self.renderables {
+            let top = y;
+            let height = renderable.desired_height(area.width) as isize;
+            y += height;
+            let bottom = y;
+            if bottom < area.y as isize {
+                continue;
+            }
+            if top > area.y as isize + area.height as isize {
+                break;
+            }
+            if top < 0 {
+                let drawn = render_offset_content(area, buf, &**renderable, (-top) as u16);
+                drawn_bottom = drawn_bottom.max(area.y + drawn);
+            } else {
+                let draw_height = (height as u16).min(area.height.saturating_sub(top as u16));
+                let draw_area = Rect::new(area.x, area.y + top as u16, area.width, draw_height);
+                renderable.render(draw_area, buf);
+                drawn_bottom = drawn_bottom.max(draw_area.y.saturating_add(draw_area.height));
+            }
+        }
 
-    fn render_content_page_prepared(&self, area: Rect, buf: &mut Buffer, page: &[Line<'static>]) {
-        Clear.render(area, buf);
-        Paragraph::new(page.to_vec()).render_ref(area, buf);
-
-        let visible = page.len();
-        if visible < area.height as usize {
-            for i in 0..(area.height as usize - visible) {
-                let add = ((visible + i).min(u16::MAX as usize)) as u16;
-                let y = area.y.saturating_add(add);
-                Span::from("~")
-                    .dim()
-                    .render_ref(Rect::new(area.x, y, 1, 1), buf);
+        for y in drawn_bottom..area.bottom() {
+            if area.width == 0 {
+                break;
+            }
+            buf[(area.x, y)] = Cell::from('~');
+            for x in area.x + 1..area.right() {
+                buf[(x, y)] = Cell::from(' ');
             }
         }
     }
@@ -162,18 +274,18 @@ impl PagerView {
         full_area: Rect,
         content_area: Rect,
         buf: &mut Buffer,
-        wrapped: &[Line<'static>],
+        total_len: usize,
     ) {
         let sep_y = content_area.bottom();
-        let sep_rect = Rect::new(full_area.x, sep_y, full_area.width, 1);
+        let sep_rect = Rect::new(full_area.x, sep_y, full_area.width, /*height*/ 1);
 
         Span::from("─".repeat(sep_rect.width as usize))
             .dim()
-            .render_ref(sep_rect, buf);
-        let percent = if wrapped.is_empty() {
+            .render(sep_rect, buf);
+        let percent = if total_len == 0 {
             100
         } else {
-            let max_scroll = wrapped.len().saturating_sub(content_area.height as usize);
+            let max_scroll = total_len.saturating_sub(content_area.height as usize);
             if max_scroll == 0 {
                 100
             } else {
@@ -186,53 +298,43 @@ impl PagerView {
         let pct_x = sep_rect.x + sep_rect.width - pct_w - 1;
         Span::from(pct_text)
             .dim()
-            .render_ref(Rect::new(pct_x, sep_rect.y, pct_w, 1), buf);
+            .render(Rect::new(pct_x, sep_rect.y, pct_w, /*height*/ 1), buf);
     }
 
     fn handle_key_event(&mut self, tui: &mut tui::Tui, key_event: KeyEvent) -> Result<()> {
         match key_event {
-            KeyEvent {
-                code: KeyCode::Up,
-                kind: KeyEventKind::Press | KeyEventKind::Repeat,
-                ..
-            } => {
+            e if self.keymap.scroll_up.is_pressed(e) => {
                 self.scroll_offset = self.scroll_offset.saturating_sub(1);
             }
-            KeyEvent {
-                code: KeyCode::Down,
-                kind: KeyEventKind::Press | KeyEventKind::Repeat,
-                ..
-            } => {
+            e if self.keymap.scroll_down.is_pressed(e) => {
                 self.scroll_offset = self.scroll_offset.saturating_add(1);
             }
-            KeyEvent {
-                code: KeyCode::PageUp,
-                kind: KeyEventKind::Press | KeyEventKind::Repeat,
-                ..
-            } => {
-                let area = self.scroll_area(tui.terminal.viewport_area);
-                self.scroll_offset = self.scroll_offset.saturating_sub(area.height as usize);
+            e if self.keymap.page_up.is_pressed(e) => {
+                let page_height = self.page_height(tui.terminal.viewport_area);
+                self.scroll_offset = self.scroll_offset.saturating_sub(page_height);
             }
-            KeyEvent {
-                code: KeyCode::PageDown | KeyCode::Char(' '),
-                kind: KeyEventKind::Press | KeyEventKind::Repeat,
-                ..
-            } => {
-                let area = self.scroll_area(tui.terminal.viewport_area);
-                self.scroll_offset = self.scroll_offset.saturating_add(area.height as usize);
+            e if self.keymap.page_down.is_pressed(e) => {
+                let page_height = self.page_height(tui.terminal.viewport_area);
+                self.scroll_offset = self.scroll_offset.saturating_add(page_height);
             }
-            KeyEvent {
-                code: KeyCode::Home,
-                kind: KeyEventKind::Press | KeyEventKind::Repeat,
-                ..
-            } => {
+            e if self.keymap.half_page_down.is_pressed(e) => {
+                let half_page = self
+                    .page_height(tui.terminal.viewport_area)
+                    .saturating_add(1)
+                    / 2;
+                self.scroll_offset = self.scroll_offset.saturating_add(half_page);
+            }
+            e if self.keymap.half_page_up.is_pressed(e) => {
+                let half_page = self
+                    .page_height(tui.terminal.viewport_area)
+                    .saturating_add(1)
+                    / 2;
+                self.scroll_offset = self.scroll_offset.saturating_sub(half_page);
+            }
+            e if self.keymap.jump_top.is_pressed(e) => {
                 self.scroll_offset = 0;
             }
-            KeyEvent {
-                code: KeyCode::End,
-                kind: KeyEventKind::Press | KeyEventKind::Repeat,
-                ..
-            } => {
+            e if self.keymap.jump_bottom.is_pressed(e) => {
                 self.scroll_offset = usize::MAX;
             }
             _ => {
@@ -240,15 +342,25 @@ impl PagerView {
             }
         }
         tui.frame_requester()
-            .schedule_frame_in(Duration::from_millis(16));
+            .schedule_frame_in(crate::tui::TARGET_FRAME_INTERVAL);
         Ok(())
+    }
+
+    /// Returns the height of one page in content rows.
+    ///
+    /// Prefers the last rendered content height (excluding header/footer chrome);
+    /// if no render has occurred yet, falls back to the content area height
+    /// computed from the given viewport.
+    fn page_height(&self, viewport_area: Rect) -> usize {
+        self.last_content_height
+            .unwrap_or_else(|| self.content_area(viewport_area).height as usize)
     }
 
     fn update_last_content_height(&mut self, height: u16) {
         self.last_content_height = Some(height as usize);
     }
 
-    fn scroll_area(&self, area: Rect) -> Rect {
+    fn content_area(&self, area: Rect) -> Rect {
         let mut area = area;
         area.y = area.y.saturating_add(1);
         area.height = area.height.saturating_sub(2);
@@ -256,258 +368,120 @@ impl PagerView {
     }
 }
 
-#[derive(Debug, Clone)]
-struct WrapCache {
-    width: u16,
-    wrapped: Vec<Line<'static>>,
-    /// For each input Text chunk, the inclusive-excluded range of wrapped lines produced.
-    chunk_ranges: Vec<std::ops::Range<usize>>,
-    base_len: usize,
+/// A renderable that caches its desired height.
+struct CachedRenderable {
+    renderable: Box<dyn Renderable>,
+    height: std::cell::Cell<Option<u16>>,
+    last_width: std::cell::Cell<Option<u16>>,
 }
 
-impl PagerView {
-    fn ensure_wrapped(&mut self, width: u16) {
-        let width = width.max(1);
-        let needs = match self.wrap_cache {
-            Some(ref c) => c.width != width || c.base_len != self.texts.len(),
-            None => true,
-        };
-        if !needs {
-            return;
-        }
-        let mut wrapped: Vec<Line<'static>> = Vec::new();
-        let mut chunk_ranges: Vec<std::ops::Range<usize>> = Vec::with_capacity(self.texts.len());
-        for text in &self.texts {
-            let start = wrapped.len();
-            for line in &text.lines {
-                let ws = crate::wrapping::word_wrap_line(line, width as usize);
-                push_owned_lines(&ws, &mut wrapped);
-            }
-            let end = wrapped.len();
-            chunk_ranges.push(start..end);
-        }
-        self.wrap_cache = Some(WrapCache {
-            width,
-            wrapped,
-            chunk_ranges,
-            base_len: self.texts.len(),
-        });
-    }
-
-    fn cached(&self) -> &[Line<'static>] {
-        if let Some(cache) = self.wrap_cache.as_ref() {
-            &cache.wrapped
-        } else {
-            &[]
-        }
-    }
-
-    fn is_scrolled_to_bottom(&self) -> bool {
-        if self.scroll_offset == usize::MAX {
-            return true;
-        }
-        let Some(cache) = &self.wrap_cache else {
-            return false;
-        };
-        let Some(height) = self.last_content_height else {
-            return false;
-        };
-        if cache.wrapped.is_empty() {
-            return true;
-        }
-        let visible = height.min(cache.wrapped.len());
-        let max_scroll = cache.wrapped.len().saturating_sub(visible);
-        self.scroll_offset >= max_scroll
-    }
-
-    /// Request that the given text chunk index be scrolled into view on next render.
-    fn scroll_chunk_into_view(&mut self, chunk_index: usize) {
-        self.pending_scroll_chunk = Some(chunk_index);
-    }
-
-    fn ensure_range_visible(
-        &mut self,
-        range: std::ops::Range<usize>,
-        viewport_height: usize,
-        total_wrapped: usize,
-    ) {
-        if viewport_height == 0 || total_wrapped == 0 {
-            return;
-        }
-        let first = range.start.min(total_wrapped.saturating_sub(1));
-        let last = range
-            .end
-            .saturating_sub(1)
-            .min(total_wrapped.saturating_sub(1));
-        let current_top = self.scroll_offset.min(total_wrapped.saturating_sub(1));
-        let current_bottom = current_top.saturating_add(viewport_height.saturating_sub(1));
-
-        if first < current_top {
-            self.scroll_offset = first;
-        } else if last > current_bottom {
-            // Scroll just enough so that 'last' is visible at the bottom
-            self.scroll_offset = last.saturating_sub(viewport_height.saturating_sub(1));
-        }
-    }
-}
-
-pub(crate) struct TranscriptOverlay {
-    view: PagerView,
-    cells: Vec<Arc<dyn HistoryCell>>,
-    highlight_cell: Option<usize>,
-    is_done: bool,
-}
-
-impl TranscriptOverlay {
-    pub(crate) fn new(transcript_cells: Vec<Arc<dyn HistoryCell>>) -> Self {
+impl CachedRenderable {
+    fn new(renderable: impl Into<Box<dyn Renderable>>) -> Self {
         Self {
-            view: PagerView::new(
-                Self::render_cells_to_texts(&transcript_cells, None),
-                "T R A N S C R I P T".to_string(),
-                usize::MAX,
-            ),
-            cells: transcript_cells,
-            highlight_cell: None,
-            is_done: false,
+            renderable: renderable.into(),
+            height: std::cell::Cell::new(None),
+            last_width: std::cell::Cell::new(None),
         }
-    }
-
-    fn render_cells_to_texts(
-        cells: &[Arc<dyn HistoryCell>],
-        highlight_cell: Option<usize>,
-    ) -> Vec<Text<'static>> {
-        let mut texts: Vec<Text<'static>> = Vec::new();
-        let mut first = true;
-        for (idx, cell) in cells.iter().enumerate() {
-            let mut lines: Vec<Line<'static>> = Vec::new();
-            if !cell.is_stream_continuation() && !first {
-                lines.push(Line::from(""));
-            }
-            let cell_lines = if Some(idx) == highlight_cell {
-                cell.transcript_lines()
-                    .into_iter()
-                    .map(Stylize::reversed)
-                    .collect()
-            } else {
-                cell.transcript_lines()
-            };
-            lines.extend(cell_lines);
-            texts.push(Text::from(lines));
-            first = false;
-        }
-        texts
-    }
-
-    pub(crate) fn insert_cell(&mut self, cell: Arc<dyn HistoryCell>) {
-        let follow_bottom = self.view.is_scrolled_to_bottom();
-        // Append as a new Text chunk (with a separating blank if needed)
-        let mut lines: Vec<Line<'static>> = Vec::new();
-        if !cell.is_stream_continuation() && !self.cells.is_empty() {
-            lines.push(Line::from(""));
-        }
-        lines.extend(cell.transcript_lines());
-        self.view.texts.push(Text::from(lines));
-        self.cells.push(cell);
-        self.view.wrap_cache = None;
-        if follow_bottom {
-            self.view.scroll_offset = usize::MAX;
-        }
-    }
-
-    pub(crate) fn set_highlight_cell(&mut self, cell: Option<usize>) {
-        self.highlight_cell = cell;
-        self.view.wrap_cache = None;
-        self.view.texts = Self::render_cells_to_texts(&self.cells, self.highlight_cell);
-        if let Some(idx) = self.highlight_cell {
-            self.view.scroll_chunk_into_view(idx);
-        }
-    }
-
-    fn render_hints(&self, area: Rect, buf: &mut Buffer) {
-        let line1 = Rect::new(area.x, area.y, area.width, 1);
-        let line2 = Rect::new(area.x, area.y.saturating_add(1), area.width, 1);
-        render_key_hints(line1, buf, PAGER_KEY_HINTS);
-        let mut pairs: Vec<(&str, &str)> = vec![("q", "quit"), ("Esc", "edit prev")];
-        if self.highlight_cell.is_some() {
-            pairs.push(("⏎", "edit message"));
-        }
-        render_key_hints(line2, buf, &pairs);
-    }
-
-    pub(crate) fn render(&mut self, area: Rect, buf: &mut Buffer) {
-        let top_h = area.height.saturating_sub(3);
-        let top = Rect::new(area.x, area.y, area.width, top_h);
-        let bottom = Rect::new(area.x, area.y + top_h, area.width, 3);
-        self.view.render(top, buf);
-        self.render_hints(bottom, buf);
     }
 }
 
-impl TranscriptOverlay {
-    pub(crate) fn handle_event(&mut self, tui: &mut tui::Tui, event: TuiEvent) -> Result<()> {
-        match event {
-            TuiEvent::Key(key_event) => match key_event {
-                KeyEvent {
-                    code: KeyCode::Char('q'),
-                    kind: KeyEventKind::Press,
-                    ..
-                }
-                | KeyEvent {
-                    code: KeyCode::Char('t'),
-                    modifiers: crossterm::event::KeyModifiers::CONTROL,
-                    kind: KeyEventKind::Press,
-                    ..
-                }
-                | KeyEvent {
-                    code: KeyCode::Char('c'),
-                    modifiers: crossterm::event::KeyModifiers::CONTROL,
-                    kind: KeyEventKind::Press,
-                    ..
-                } => {
-                    self.is_done = true;
-                    Ok(())
-                }
-                other => self.view.handle_key_event(tui, other),
-            },
-            TuiEvent::Draw => {
-                tui.draw(u16::MAX, |frame| {
-                    self.render(frame.area(), frame.buffer);
-                })?;
-                Ok(())
-            }
-            _ => Ok(()),
+impl Renderable for CachedRenderable {
+    fn render(&self, area: Rect, buf: &mut Buffer) {
+        self.renderable.render(area, buf);
+    }
+
+    fn render_scrolled(&self, area: Rect, buf: &mut Buffer, scroll_offset: u16) -> bool {
+        self.renderable.render_scrolled(area, buf, scroll_offset)
+    }
+
+    fn desired_height(&self, width: u16) -> u16 {
+        if self.last_width.get() != Some(width) {
+            let height = self.renderable.desired_height(width);
+            self.height.set(Some(height));
+            self.last_width.set(Some(width));
         }
+        self.height.get().unwrap_or(0)
     }
-    pub(crate) fn is_done(&self) -> bool {
-        self.is_done
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum TranscriptHistoryState {
+    #[default]
+    Idle,
+    LoadingOlder,
+    LoadingBeginning,
+    Partial,
+    Failed,
+    Complete,
+}
+
+impl TranscriptHistoryState {
+    pub(crate) fn has_unloaded_history(self) -> bool {
+        matches!(
+            self,
+            Self::LoadingOlder | Self::LoadingBeginning | Self::Partial | Self::Failed
+        )
     }
+}
+
+pub(crate) struct PagerAction {
+    pub(crate) key: KeyBinding,
+    pub(crate) label: &'static str,
+    pub(crate) run: Box<dyn FnOnce() + Send>,
 }
 
 pub(crate) struct StaticOverlay {
+    pub(crate) action: Option<PagerAction>,
     view: PagerView,
     is_done: bool,
 }
 
 impl StaticOverlay {
-    pub(crate) fn with_title(lines: Vec<Line<'static>>, title: String) -> Self {
+    const HINTS_HEIGHT: u16 = 3;
+
+    pub(crate) fn with_title(
+        lines: Vec<Line<'static>>,
+        title: String,
+        keymap: PagerKeymap,
+    ) -> Self {
+        let paragraph = Paragraph::new(Text::from(lines)).wrap(Wrap { trim: false });
+        Self::with_renderables(
+            vec![Box::new(CachedRenderable::new(paragraph))],
+            title,
+            keymap,
+        )
+    }
+
+    pub(crate) fn with_renderables(
+        renderables: Vec<Box<dyn Renderable>>,
+        title: String,
+        keymap: PagerKeymap,
+    ) -> Self {
         Self {
-            view: PagerView::new(vec![Text::from(lines)], title, 0),
+            view: PagerView::new(renderables, title, /*scroll_offset*/ 0, keymap),
             is_done: false,
+            action: None,
         }
     }
 
     fn render_hints(&self, area: Rect, buf: &mut Buffer) {
         let line1 = Rect::new(area.x, area.y, area.width, 1);
         let line2 = Rect::new(area.x, area.y.saturating_add(1), area.width, 1);
-        render_key_hints(line1, buf, PAGER_KEY_HINTS);
-        let pairs = [("q", "quit")];
+        render_navigation_hints(line1, buf, &self.view.keymap);
+        let mut pairs = vec![(
+            first_or_empty(&self.view.keymap, "close", &self.view.keymap.close),
+            "close",
+        )];
+        if let Some(action) = &self.action {
+            pairs.push((vec![action.key.into()], action.label));
+        }
         render_key_hints(line2, buf, &pairs);
     }
 
     pub(crate) fn render(&mut self, area: Rect, buf: &mut Buffer) {
-        let top_h = area.height.saturating_sub(3);
+        let top_h = area.height.saturating_sub(Self::HINTS_HEIGHT);
         let top = Rect::new(area.x, area.y, area.width, top_h);
-        let bottom = Rect::new(area.x, area.y + top_h, area.width, 3);
+        let bottom = Rect::new(area.x, area.y + top_h, area.width, Self::HINTS_HEIGHT);
         self.view.render(top, buf);
         self.render_hints(bottom, buf);
     }
@@ -516,24 +490,20 @@ impl StaticOverlay {
 impl StaticOverlay {
     pub(crate) fn handle_event(&mut self, tui: &mut tui::Tui, event: TuiEvent) -> Result<()> {
         match event {
-            TuiEvent::Key(key_event) => match key_event {
-                KeyEvent {
-                    code: KeyCode::Char('q'),
-                    kind: KeyEventKind::Press,
-                    ..
-                }
-                | KeyEvent {
-                    code: KeyCode::Char('c'),
-                    modifiers: crossterm::event::KeyModifiers::CONTROL,
-                    kind: KeyEventKind::Press,
-                    ..
-                } => {
+            TuiEvent::Key(key) => {
+                if self.view.keymap.close.is_pressed(key) {
                     self.is_done = true;
-                    Ok(())
+                } else if key.kind == crossterm::event::KeyEventKind::Press
+                    && let Some(action) = self.action.take_if(|action| action.key.is_press(key))
+                {
+                    self.is_done = true;
+                    (action.run)();
+                } else {
+                    return self.view.handle_key_event(tui, key);
                 }
-                other => self.view.handle_key_event(tui, other),
-            },
-            TuiEvent::Draw => {
+                Ok(())
+            }
+            TuiEvent::Draw | TuiEvent::Resume | TuiEvent::Resize(_) | TuiEvent::FocusGained => {
                 tui.draw(u16::MAX, |frame| {
                     self.render(frame.area(), frame.buffer);
                 })?;
@@ -551,286 +521,98 @@ impl StaticOverlay {
 mod tests {
     use super::*;
     use insta::assert_snapshot;
-    use std::collections::HashMap;
-    use std::path::PathBuf;
-    use std::sync::Arc;
-    use std::time::Duration;
-
-    use crate::exec_cell::CommandOutput;
-    use crate::history_cell::HistoryCell;
-    use crate::history_cell::PatchEventType;
-    use crate::history_cell::new_patch_event;
-    use codex_core::protocol::FileChange;
-    use codex_protocol::parse_command::ParsedCommand;
+    use pretty_assertions::assert_eq;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
 
-    #[derive(Debug)]
-    struct TestCell {
-        lines: Vec<Line<'static>>,
-    }
-
-    impl crate::history_cell::HistoryCell for TestCell {
-        fn display_lines(&self, _width: u16) -> Vec<Line<'static>> {
-            self.lines.clone()
-        }
-
-        fn transcript_lines(&self) -> Vec<Line<'static>> {
-            self.lines.clone()
-        }
-    }
-
-    #[test]
-    fn edit_prev_hint_is_visible() {
-        let mut overlay = TranscriptOverlay::new(vec![Arc::new(TestCell {
-            lines: vec![Line::from("hello")],
-        })]);
-
-        // Render into a small buffer and assert the backtrack hint is present
-        let area = Rect::new(0, 0, 40, 10);
-        let mut buf = Buffer::empty(area);
-        overlay.render(area, &mut buf);
-
-        // Flatten buffer to a string and check for the hint text
-        let mut s = String::new();
-        for y in area.y..area.bottom() {
-            for x in area.x..area.right() {
-                s.push(buf[(x, y)].symbol().chars().next().unwrap_or(' '));
-            }
-            s.push('\n');
-        }
-        assert!(
-            s.contains("edit prev"),
-            "expected 'edit prev' hint in overlay footer, got: {s:?}"
+    fn paragraph_block(label: &str, lines: usize) -> Box<dyn Renderable> {
+        let text = Text::from(
+            (0..lines)
+                .map(|i| Line::from(format!("{label}{i}")))
+                .collect::<Vec<_>>(),
         );
+        Box::new(Paragraph::new(text)) as Box<dyn Renderable>
+    }
+
+    fn default_pager_keymap() -> crate::keymap::PagerKeymap {
+        crate::keymap::RuntimeKeymap::defaults().pager.clone()
+    }
+
+    fn static_overlay(lines: Vec<Line<'static>>, title: &str) -> StaticOverlay {
+        StaticOverlay::with_title(lines, title.to_string(), default_pager_keymap())
+    }
+
+    fn pager_view(
+        renderables: Vec<Box<dyn Renderable>>,
+        title: &str,
+        scroll_offset: usize,
+    ) -> PagerView {
+        PagerView::new(
+            renderables,
+            title.to_string(),
+            scroll_offset,
+            default_pager_keymap(),
+        )
     }
 
     #[test]
-    fn transcript_overlay_snapshot_basic() {
-        // Prepare a transcript overlay with a few lines
-        let mut overlay = TranscriptOverlay::new(vec![
-            Arc::new(TestCell {
-                lines: vec![Line::from("alpha")],
-            }),
-            Arc::new(TestCell {
-                lines: vec![Line::from("beta")],
-            }),
-            Arc::new(TestCell {
-                lines: vec![Line::from("gamma")],
-            }),
-        ]);
-        let mut term = Terminal::new(TestBackend::new(40, 10)).expect("term");
-        term.draw(|f| overlay.render(f.area(), f.buffer_mut()))
-            .expect("draw");
-        assert_snapshot!(term.backend());
-    }
+    fn footer_hints_display_chords_without_internal_dispatch_keys() {
+        use codex_config::types::KeybindingSpec;
+        use codex_config::types::KeybindingsSpec;
+        use codex_config::types::TuiKeymap;
 
-    fn buffer_to_text(buf: &Buffer, area: Rect) -> String {
-        let mut out = String::new();
-        for y in area.y..area.bottom() {
-            for x in area.x..area.right() {
-                let symbol = buf[(x, y)].symbol();
-                if symbol.is_empty() {
-                    out.push(' ');
-                } else {
-                    out.push(symbol.chars().next().unwrap_or(' '));
-                }
-            }
-            // Trim trailing spaces for stability.
-            while out.ends_with(' ') {
-                out.pop();
-            }
-            out.push('\n');
-        }
-        out
+        let mut config = TuiKeymap::default();
+        config.pager.page_up = Some(KeybindingsSpec::One(KeybindingSpec(
+            "ctrl-x page-up".to_string(),
+        )));
+        let keymap = crate::keymap::RuntimeKeymap::from_config(&config).expect("valid pager chord");
+
+        assert_eq!(
+            first_or_empty(&keymap.pager, "page_up", &keymap.pager.page_up),
+            vec![ShortcutHint::Chord {
+                prefix: key_hint::ctrl(KeyCode::Char('x')),
+                completion: key_hint::plain(KeyCode::PageUp),
+            }]
+        );
     }
 
     #[test]
-    fn transcript_overlay_apply_patch_scroll_vt100_clears_previous_page() {
-        let cwd = PathBuf::from("/repo");
-        let mut cells: Vec<Arc<dyn HistoryCell>> = Vec::new();
 
-        let mut approval_changes = HashMap::new();
-        approval_changes.insert(
-            PathBuf::from("foo.txt"),
-            FileChange::Add {
-                content: "hello\nworld\n".to_string(),
-            },
-        );
-        let approval_cell: Arc<dyn HistoryCell> = Arc::new(new_patch_event(
-            PatchEventType::ApprovalRequest,
-            approval_changes,
-            &cwd,
-        ));
-        cells.push(approval_cell);
-
-        let mut apply_changes = HashMap::new();
-        apply_changes.insert(
-            PathBuf::from("foo.txt"),
-            FileChange::Add {
-                content: "hello\nworld\n".to_string(),
-            },
-        );
-        let apply_begin_cell: Arc<dyn HistoryCell> = Arc::new(new_patch_event(
-            PatchEventType::ApplyBegin {
-                auto_approved: false,
-            },
-            apply_changes,
-            &cwd,
-        ));
-        cells.push(apply_begin_cell);
-
-        let apply_end_cell: Arc<dyn HistoryCell> =
-            Arc::new(crate::history_cell::new_user_approval_decision(vec![
-                "✓ Patch applied".green().bold().into(),
-                "src/foo.txt".dim().into(),
-            ]));
-        cells.push(apply_end_cell);
-
-        let mut exec_cell = crate::exec_cell::new_active_exec_command(
-            "exec-1".into(),
-            vec!["bash".into(), "-lc".into(), "ls".into()],
-            vec![ParsedCommand::Unknown { cmd: "ls".into() }],
-        );
-        exec_cell.complete_call(
-            "exec-1",
-            CommandOutput {
-                exit_code: 0,
-                stdout: "src\nREADME.md\n".into(),
-                stderr: String::new(),
-                formatted_output: "src\nREADME.md\n".into(),
-            },
-            Duration::from_millis(420),
-        );
-        let exec_cell: Arc<dyn HistoryCell> = Arc::new(exec_cell);
-        cells.push(exec_cell);
-
-        let mut overlay = TranscriptOverlay::new(cells);
-        let area = Rect::new(0, 0, 80, 12);
-        let mut buf = Buffer::empty(area);
-
-        overlay.render(area, &mut buf);
-        overlay.view.scroll_offset = 0;
-        overlay.view.wrap_cache = None;
-        overlay.render(area, &mut buf);
-
-        let snapshot = buffer_to_text(&buf, area);
-        assert_snapshot!("transcript_overlay_apply_patch_scroll_vt100", snapshot);
-    }
-
-    #[test]
-    fn transcript_overlay_keeps_scroll_pinned_at_bottom() {
-        let mut overlay = TranscriptOverlay::new(
-            (0..20)
-                .map(|i| {
-                    Arc::new(TestCell {
-                        lines: vec![Line::from(format!("line{i}"))],
-                    }) as Arc<dyn HistoryCell>
-                })
-                .collect(),
-        );
-        let mut term = Terminal::new(TestBackend::new(40, 12)).expect("term");
-        term.draw(|f| overlay.render(f.area(), f.buffer_mut()))
-            .expect("draw");
-
-        assert!(
-            overlay.view.is_scrolled_to_bottom(),
-            "expected initial render to leave view at bottom"
-        );
-
-        overlay.insert_cell(Arc::new(TestCell {
-            lines: vec!["tail".into()],
-        }));
-
-        assert_eq!(overlay.view.scroll_offset, usize::MAX);
-    }
-
-    #[test]
-    fn transcript_overlay_preserves_manual_scroll_position() {
-        let mut overlay = TranscriptOverlay::new(
-            (0..20)
-                .map(|i| {
-                    Arc::new(TestCell {
-                        lines: vec![Line::from(format!("line{i}"))],
-                    }) as Arc<dyn HistoryCell>
-                })
-                .collect(),
-        );
-        let mut term = Terminal::new(TestBackend::new(40, 12)).expect("term");
-        term.draw(|f| overlay.render(f.area(), f.buffer_mut()))
-            .expect("draw");
-
-        overlay.view.scroll_offset = 0;
-
-        overlay.insert_cell(Arc::new(TestCell {
-            lines: vec!["tail".into()],
-        }));
-
-        assert_eq!(overlay.view.scroll_offset, 0);
-    }
-
-    #[test]
     fn static_overlay_snapshot_basic() {
         // Prepare a static overlay with a few lines and a title
-        let mut overlay = StaticOverlay::with_title(
+        let mut overlay = static_overlay(
             vec!["one".into(), "two".into(), "three".into()],
-            "S T A T I C".to_string(),
+            "S T A T I C",
         );
-        let mut term = Terminal::new(TestBackend::new(40, 10)).expect("term");
+        let mut term = Terminal::new(TestBackend::new(/*width*/ 40, /*height*/ 10)).expect("term");
         term.draw(|f| overlay.render(f.area(), f.buffer_mut()))
             .expect("draw");
         assert_snapshot!(term.backend());
     }
 
     #[test]
-    fn pager_wrap_cache_reuses_for_same_width_and_rebuilds_on_change() {
-        let long = "This is a long line that should wrap multiple times to ensure non-empty wrapped output.";
-        let mut pv = PagerView::new(
-            vec![Text::from(vec![long.into()]), Text::from(vec![long.into()])],
-            "T".to_string(),
-            0,
+    fn static_overlay_wraps_long_lines() {
+        let mut overlay = static_overlay(
+            vec!["a very long line that should wrap when rendered within a narrow pager overlay width".into()],
+            "S T A T I C",
         );
-
-        // Build cache at width 24
-        pv.ensure_wrapped(24);
-        let w1 = pv.cached();
-        assert!(!w1.is_empty(), "expected wrapped output to be non-empty");
-        let ptr1 = w1.as_ptr();
-
-        // Re-run with same width: cache should be reused (pointer stability heuristic)
-        pv.ensure_wrapped(24);
-        let w2 = pv.cached();
-        let ptr2 = w2.as_ptr();
-        assert_eq!(ptr1, ptr2, "cache should not rebuild for unchanged width");
-
-        // Change width: cache should rebuild and likely produce different length
-        // Drop immutable borrow before mutating
-        let prev_len = w2.len();
-        pv.ensure_wrapped(36);
-        let w3 = pv.cached();
-        assert_ne!(
-            prev_len,
-            w3.len(),
-            "wrapped length should change on width change"
-        );
+        let mut term = Terminal::new(TestBackend::new(/*width*/ 24, /*height*/ 8)).expect("term");
+        term.draw(|f| overlay.render(f.area(), f.buffer_mut()))
+            .expect("draw");
+        assert_snapshot!(term.backend());
     }
 
     #[test]
-    fn pager_wrap_cache_invalidates_on_append() {
-        let long = "Another long line for wrapping behavior verification.";
-        let mut pv = PagerView::new(vec![Text::from(vec![long.into()])], "T".to_string(), 0);
-        pv.ensure_wrapped(28);
-        let w1 = pv.cached();
-        let len1 = w1.len();
-
-        // Append new lines should cause ensure_wrapped to rebuild due to len change
-        pv.texts.push(Text::from(vec![long.into()]));
-        pv.texts.push(Text::from(vec![long.into()]));
-        pv.ensure_wrapped(28);
-        let w2 = pv.cached();
-        assert!(
-            w2.len() >= len1,
-            "wrapped length should grow or stay same after append"
+    fn pager_view_content_height_counts_renderables() {
+        let pv = pager_view(
+            vec![
+                paragraph_block("a", /*lines*/ 2),
+                paragraph_block("b", /*lines*/ 3),
+            ],
+            "T",
+            /*scroll_offset*/ 0,
         );
+
+        assert_eq!(pv.content_height(/*width*/ 80), 5);
     }
 }

@@ -1,34 +1,33 @@
+use unicode_bidi::BidiClass;
+use unicode_bidi::bidi_class;
 use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::UnicodeWidthChar;
-use unicode_width::UnicodeWidthStr;
 
-/// Truncate a tool result to fit within the given height and width. If the text is valid JSON, we format it in a compact way before truncating.
-/// This is a best-effort approach that may not work perfectly for text where 1 grapheme is rendered as multiple terminal cells.
-pub(crate) fn format_and_truncate_tool_result(
-    text: &str,
-    max_lines: usize,
-    line_width: usize,
-) -> String {
-    // Work out the maximum number of graphemes we can display for a result.
-    // It's not guaranteed that 1 grapheme = 1 cell, so we subtract 1 per line as a fudge factor.
-    // It also won't handle future terminal resizes properly, but it's an OK approximation for now.
-    let max_graphemes = (max_lines * line_width).saturating_sub(max_lines);
+use crate::width::display_width;
 
-    if let Some(formatted_json) = format_json_compact(text) {
-        truncate_text(&formatted_json, max_graphemes)
-    } else {
-        truncate_text(text, max_graphemes)
+/// Returns whether the text contains a strong RTL character or an Arabic number.
+pub(crate) fn contains_rtl_or_arabic_number(text: &str) -> bool {
+    text.chars()
+        .any(|c| matches!(bidi_class(c), BidiClass::R | BidiClass::AL | BidiClass::AN))
+}
+
+pub(crate) fn capitalize_first(input: &str) -> String {
+    let mut chars = input.chars();
+    match chars.next() {
+        Some(first) => {
+            let mut capitalized = first.to_uppercase().collect::<String>();
+            capitalized.push_str(chars.as_str());
+            capitalized
+        }
+        None => String::new(),
     }
 }
 
-/// Format JSON text in a compact single-line format with spaces for better Ratatui wrapping.
-/// Ex: `{"a":"b",c:["d","e"]}` -> `{"a": "b", "c": ["d", "e"]}`
-/// Returns the formatted JSON string if the input is valid JSON, otherwise returns None.
-/// This is a little complicated, but it's necessary because Ratatui's wrapping is *very* limited
-/// and can only do line breaks at whitespace. If we use the default serde_json format, we get lines
-/// without spaces that Ratatui can't wrap nicely. If we use the serde_json pretty format as-is,
-/// it's much too sparse and uses too many terminal rows.
-/// Relevant issue: https://github.com/ratatui/ratatui/issues/293
+/// Formats JSON on one line with spaces after separators for readability and natural wrap points.
+///
+/// Compact JSON is hard to scan, while pretty-printed JSON consumes unnecessary terminal rows.
+/// Returns the formatted JSON string for valid input, or `None` otherwise.
+///
+/// Example: `{"a":"b","c":["d","e"]}` becomes `{"a": "b", "c": ["d", "e"]}`.
 pub(crate) fn format_json_compact(text: &str) -> Option<String> {
     let json = serde_json::from_str::<serde_json::Value>(text).ok()?;
     let json_pretty = serde_json::to_string_pretty(&json).unwrap_or_else(|_| json.to_string());
@@ -109,7 +108,7 @@ pub(crate) fn center_truncate_path(path: &str, max_width: usize) -> String {
     if max_width == 0 {
         return String::new();
     }
-    if UnicodeWidthStr::width(path) <= max_width {
+    if display_width(path) <= max_width {
         return path.to_string();
     }
 
@@ -130,7 +129,7 @@ pub(crate) fn center_truncate_path(path: &str, max_width: usize) -> String {
     if raw_segments.is_empty() {
         if has_leading_sep {
             let root = sep.to_string();
-            if UnicodeWidthStr::width(root.as_str()) <= max_width {
+            if display_width(root.as_str()) <= max_width {
                 return root;
             }
         }
@@ -162,69 +161,37 @@ pub(crate) fn center_truncate_path(path: &str, max_width: usize) -> String {
         if allowed_width == 0 {
             return String::new();
         }
-        if UnicodeWidthStr::width(original) <= allowed_width {
+        if display_width(original) <= allowed_width {
             return original.to_string();
         }
         if allowed_width == 1 {
             return "…".to_string();
         }
 
-        let mut kept: Vec<char> = Vec::new();
+        let mut kept = Vec::new();
         let mut used_width = 1; // reserve space for leading ellipsis
-        for ch in original.chars().rev() {
-            let ch_width = UnicodeWidthChar::width(ch).unwrap_or(0);
-            if used_width + ch_width > allowed_width {
+        for grapheme in original.graphemes(/*is_extended*/ true).rev() {
+            let grapheme_width = display_width(grapheme);
+            if used_width + grapheme_width > allowed_width {
                 break;
             }
-            used_width += ch_width;
-            kept.push(ch);
+            used_width += grapheme_width;
+            kept.push(grapheme);
         }
         kept.reverse();
         let mut truncated = String::from("…");
-        for ch in kept {
-            truncated.push(ch);
+        for grapheme in kept {
+            truncated.push_str(grapheme);
         }
         truncated
     };
 
-    let mut combos: Vec<(usize, usize)> = Vec::new();
     let segment_count = raw_segments.len();
-    for left in 1..=segment_count {
-        let min_right = if left == segment_count { 0 } else { 1 };
-        for right in min_right..=(segment_count - left) {
-            combos.push((left, right));
-        }
-    }
-    let desired_suffix = if segment_count > 1 {
-        std::cmp::min(2, segment_count - 1)
-    } else {
-        0
-    };
-    let mut prioritized: Vec<(usize, usize)> = Vec::new();
-    let mut fallback: Vec<(usize, usize)> = Vec::new();
-    for combo in combos {
-        if combo.1 >= desired_suffix {
-            prioritized.push(combo);
-        } else {
-            fallback.push(combo);
-        }
-    }
-    let sort_combos = |items: &mut Vec<(usize, usize)>| {
-        items.sort_by(|(left_a, right_a), (left_b, right_b)| {
-            left_b
-                .cmp(left_a)
-                .then_with(|| right_b.cmp(right_a))
-                .then_with(|| (left_b + right_b).cmp(&(left_a + right_a)))
-        });
-    };
-    sort_combos(&mut prioritized);
-    sort_combos(&mut fallback);
-
     let fit_segments =
         |segments: &mut Vec<Segment<'_>>, allow_front_truncate: bool| -> Option<String> {
             loop {
                 let candidate = assemble(has_leading_sep, segments);
-                let width = UnicodeWidthStr::width(candidate.as_str());
+                let width = display_width(candidate.as_str());
                 if width <= max_width {
                     return Some(candidate);
                 }
@@ -251,11 +218,11 @@ pub(crate) fn center_truncate_path(path: &str, max_width: usize) -> String {
 
                 let mut changed = false;
                 for idx in indices {
-                    let original_width = UnicodeWidthStr::width(segments[idx].original);
+                    let original_width = display_width(segments[idx].original);
                     if original_width <= max_width && segment_count > 2 {
                         continue;
                     }
-                    let seg_width = UnicodeWidthStr::width(segments[idx].text.as_str());
+                    let seg_width = display_width(segments[idx].text.as_str());
                     let other_width = width.saturating_sub(seg_width);
                     let allowed_width = max_width.saturating_sub(other_width).max(1);
                     let new_text = front_truncate(segments[idx].original, allowed_width);
@@ -272,7 +239,53 @@ pub(crate) fn center_truncate_path(path: &str, max_width: usize) -> String {
             }
         };
 
-    for (left_count, right_count) in prioritized.into_iter().chain(fallback.into_iter()) {
+    // For paths with a gap, each nonempty segment needs a separator and its
+    // display width. Only segments wider than the budget can shrink to "…".
+    // Interior empty segments collapse, but a final empty segment leaves a
+    // separator after the suffix (or directly after the ellipsis).
+    let outer_separators =
+        usize::from(has_leading_sep) + usize::from(raw_segments.last() == Some(&""));
+    let mut prefix_widths = Vec::with_capacity(segment_count + 1);
+    prefix_widths.push(0);
+    let mut total = 0;
+    for segment in &raw_segments {
+        if !segment.is_empty() {
+            let width = display_width(segment);
+            total += 1 + if width > max_width { 1 } else { width };
+        }
+        prefix_widths.push(total);
+    }
+
+    let can_fit = |left: usize, right: usize| {
+        let suffix_width = total - prefix_widths[segment_count - right];
+        outer_separators + prefix_widths[left] + 1 + suffix_width <= max_width
+    };
+
+    // The full path was already too wide. Retry it only if separators can
+    // collapse or individual segments can be shortened without a gap.
+    let full = (segment_count <= 2 || has_trailing_sep || raw_segments.contains(&""))
+        .then_some((segment_count, 0));
+
+    // Prefer at least two trailing segments, then longer prefixes and suffixes.
+    // Skip an entire prefix if even the shortest preferred suffix cannot fit.
+    let preferred = (1..segment_count.saturating_sub(2))
+        .rev()
+        .filter(|&left| can_fit(left, 2))
+        .flat_map(|left| {
+            (2..segment_count - left)
+                .rev()
+                .map(move |right| (left, right))
+        });
+    let fallback = (1..segment_count.saturating_sub(1))
+        .rev()
+        .map(|left| (left, 1));
+
+    for (left_count, right_count) in full.into_iter().chain(preferred).chain(fallback) {
+        let need_ellipsis = right_count > 0;
+        if need_ellipsis && !can_fit(left_count, right_count) {
+            continue;
+        }
+
         let mut segments: Vec<Segment<'_>> = raw_segments[..left_count]
             .iter()
             .map(|seg| Segment {
@@ -283,7 +296,6 @@ pub(crate) fn center_truncate_path(path: &str, max_width: usize) -> String {
             })
             .collect();
 
-        let need_ellipsis = left_count + right_count < segment_count;
         if need_ellipsis {
             segments.push(Segment {
                 original: "…",
@@ -291,9 +303,6 @@ pub(crate) fn center_truncate_path(path: &str, max_width: usize) -> String {
                 truncatable: false,
                 is_suffix: false,
             });
-        }
-
-        if right_count > 0 {
             segments.extend(
                 raw_segments[segment_count - right_count..]
                     .iter()
@@ -315,88 +324,76 @@ pub(crate) fn center_truncate_path(path: &str, max_width: usize) -> String {
     front_truncate(path, max_width)
 }
 
+/// Join a list of strings with proper English punctuation.
+/// Examples:
+/// - [] -> ""
+/// - ["apple"] -> "apple"
+/// - ["apple", "banana"] -> "apple and banana"
+/// - ["apple", "banana", "cherry"] -> "apple, banana and cherry"
+pub(crate) fn proper_join<T: AsRef<str>>(items: &[T]) -> String {
+    match items.len() {
+        0 => String::new(),
+        1 => items[0].as_ref().to_string(),
+        2 => format!("{} and {}", items[0].as_ref(), items[1].as_ref()),
+        _ => {
+            let last = items[items.len() - 1].as_ref();
+            let mut result = String::new();
+
+            for (i, item) in items.iter().take(items.len() - 1).enumerate() {
+                if i > 0 {
+                    result.push_str(", ");
+                }
+                result.push_str(item.as_ref());
+            }
+
+            format!("{result} and {last}")
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use pretty_assertions::assert_eq;
 
     #[test]
-    fn test_truncate_text() {
-        let text = "Hello, world!";
-        let truncated = truncate_text(text, 8);
-        assert_eq!(truncated, "Hello...");
-    }
-
-    #[test]
-    fn test_truncate_empty_string() {
-        let text = "";
-        let truncated = truncate_text(text, 5);
-        assert_eq!(truncated, "");
-    }
-
-    #[test]
-    fn test_truncate_max_graphemes_zero() {
-        let text = "Hello";
-        let truncated = truncate_text(text, 0);
-        assert_eq!(truncated, "");
-    }
-
-    #[test]
-    fn test_truncate_max_graphemes_one() {
-        let text = "Hello";
-        let truncated = truncate_text(text, 1);
-        assert_eq!(truncated, "H");
-    }
-
-    #[test]
-    fn test_truncate_max_graphemes_two() {
-        let text = "Hello";
-        let truncated = truncate_text(text, 2);
-        assert_eq!(truncated, "He");
-    }
-
-    #[test]
-    fn test_truncate_max_graphemes_three_boundary() {
-        let text = "Hello";
-        let truncated = truncate_text(text, 3);
-        assert_eq!(truncated, "...");
-    }
-
-    #[test]
-    fn test_truncate_text_shorter_than_limit() {
-        let text = "Hi";
-        let truncated = truncate_text(text, 10);
-        assert_eq!(truncated, "Hi");
-    }
-
-    #[test]
-    fn test_truncate_text_exact_length() {
-        let text = "Hello";
-        let truncated = truncate_text(text, 5);
-        assert_eq!(truncated, "Hello");
+    fn truncate_text_respects_the_grapheme_limit_and_leaves_room_for_ellipsis() {
+        for (text, limit, expected) in [
+            ("", 5, ""),
+            ("Hello", 0, ""),
+            ("Hello", 1, "H"),
+            ("Hello", 2, "He"),
+            ("Hello", 3, "..."),
+            ("Hello", 5, "Hello"),
+            ("Hi", 10, "Hi"),
+            ("Hello, world!", 8, "Hello..."),
+        ] {
+            let truncated = truncate_text(text, limit);
+            assert_eq!(truncated, expected, "{text:?}, limit {limit}");
+        }
     }
 
     #[test]
     fn test_truncate_emoji() {
         let text = "👋🌍🚀✨💫";
-        let truncated = truncate_text(text, 3);
+        let truncated = truncate_text(text, /*max_graphemes*/ 3);
         assert_eq!(truncated, "...");
 
-        let truncated_longer = truncate_text(text, 4);
+        let truncated_longer = truncate_text(text, /*max_graphemes*/ 4);
         assert_eq!(truncated_longer, "👋...");
     }
 
     #[test]
     fn test_truncate_unicode_combining_characters() {
         let text = "é́ñ̃"; // Characters with combining marks
-        let truncated = truncate_text(text, 2);
+        let truncated = truncate_text(text, /*max_graphemes*/ 2);
         assert_eq!(truncated, "é́ñ̃");
     }
 
     #[test]
     fn test_truncate_very_long_text() {
         let text = "a".repeat(1000);
-        let truncated = truncate_text(&text, 10);
+        let truncated = truncate_text(&text, /*max_graphemes*/ 10);
         assert_eq!(truncated, "aaaaaaa...");
         assert_eq!(truncated.len(), 10); // 7 'a's + 3 dots
     }
@@ -422,21 +419,35 @@ mod tests {
     fn test_center_truncate_doesnt_truncate_short_path() {
         let sep = std::path::MAIN_SEPARATOR;
         let path = format!("{sep}Users{sep}codex{sep}Public");
-        let truncated = center_truncate_path(&path, 40);
+        let truncated = center_truncate_path(&path, /*max_width*/ 40);
 
         assert_eq!(truncated, path);
     }
 
     #[test]
     fn test_center_truncate_truncates_long_path() {
-        let sep = std::path::MAIN_SEPARATOR;
-        let path = format!("~{sep}hello{sep}the{sep}fox{sep}is{sep}very{sep}fast");
-        let truncated = center_truncate_path(&path, 24);
-
-        assert_eq!(
-            truncated,
-            format!("~{sep}hello{sep}the{sep}…{sep}very{sep}fast")
-        );
+        let sep = std::path::MAIN_SEPARATOR_STR;
+        for (path, width, expected) in [
+            (
+                "~/hello/the/fox/is/very/fast",
+                24,
+                "~/hello/the/…/very/fast",
+            ),
+            ("根/甲/目录/乙/丙/文/件", 10, "根/…/文/件"),
+            ("a/\u{301}/long/dir/b/c", 8, "a/\u{301}/…/b/c"),
+            ("a//b//long/other/c", 7, "a/b/…/c"),
+            ("a//long//c//", 6, "a/…/c/"),
+            ("a//long//c//", 5, "a/…/"),
+            ("a/b/c/d/e/", 9, "a/b/c/d/e"),
+            ("a/b/c/d/verylongfilename", 8, "a/…/d/…e"),
+        ] {
+            let path = path.replace('/', sep);
+            assert_eq!(
+                center_truncate_path(&path, width),
+                expected.replace('/', sep),
+                "{path:?}, width {width}"
+            );
+        }
     }
 
     #[test]
@@ -445,7 +456,7 @@ mod tests {
         let path = format!(
             "C:{sep}Users{sep}codex{sep}Projects{sep}super{sep}long{sep}windows{sep}path{sep}file.txt"
         );
-        let truncated = center_truncate_path(&path, 36);
+        let truncated = center_truncate_path(&path, /*max_width*/ 36);
 
         let expected = format!("C:{sep}Users{sep}codex{sep}…{sep}path{sep}file.txt");
 
@@ -456,7 +467,7 @@ mod tests {
     fn test_center_truncate_handles_long_segment() {
         let sep = std::path::MAIN_SEPARATOR;
         let path = format!("~{sep}supercalifragilisticexpialidocious");
-        let truncated = center_truncate_path(&path, 18);
+        let truncated = center_truncate_path(&path, /*max_width*/ 18);
 
         assert_eq!(truncated, format!("~{sep}…cexpialidocious"));
     }
@@ -521,5 +532,21 @@ mod tests {
         assert_eq!(format_json_compact("false").unwrap(), "false");
         assert_eq!(format_json_compact("null").unwrap(), "null");
         assert_eq!(format_json_compact(r#""string""#).unwrap(), r#""string""#);
+    }
+
+    #[test]
+    fn test_proper_join() {
+        let empty: Vec<String> = vec![];
+        assert_eq!(proper_join(&empty), "");
+        assert_eq!(proper_join(&["apple"]), "apple");
+        assert_eq!(proper_join(&["apple", "banana"]), "apple and banana");
+        assert_eq!(
+            proper_join(&["apple", "banana", "cherry"]),
+            "apple, banana and cherry"
+        );
+        assert_eq!(
+            proper_join(&["apple", "banana", "cherry", "date"]),
+            "apple, banana, cherry and date"
+        );
     }
 }

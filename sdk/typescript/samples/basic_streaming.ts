@@ -1,30 +1,26 @@
-#!/usr/bin/env -S NODE_NO_WARNINGS=1 pnpm ts-node-esm --files
+#!/usr/bin/env node
 
 import { createInterface } from "node:readline/promises";
 import { stdin as input, stdout as output } from "node:process";
 
 import { Codex } from "@openai/codex-sdk";
 import type { ThreadEvent, ThreadItem } from "@openai/codex-sdk";
-import path from "node:path";
+import { codexPathOverride } from "./helpers.ts";
 
-const executablePath =
-  process.env.CODEX_EXECUTABLE ??
-  path.join(process.cwd(), "..", "..", "codex-rs", "target", "debug", "codex");
-
-const codex = new Codex({ executablePath });
+const codex = new Codex({ codexPathOverride: codexPathOverride() });
 const thread = codex.startThread();
 const rl = createInterface({ input, output });
 
 const handleItemCompleted = (item: ThreadItem): void => {
-  switch (item.item_type) {
-    case "assistant_message":
+  switch (item.type) {
+    case "agent_message":
       console.log(`Assistant: ${item.text}`);
       break;
     case "reasoning":
       console.log(`Reasoning: ${item.text}`);
       break;
     case "command_execution": {
-      const exitText = item.exit_code !== undefined ? ` Exit code ${item.exit_code}.` : "";
+      const exitText = item.exit_code != null ? ` Exit code ${item.exit_code}.` : "";
       console.log(`Command ${item.command} ${item.status}.${exitText}`);
       break;
     }
@@ -38,7 +34,7 @@ const handleItemCompleted = (item: ThreadItem): void => {
 };
 
 const handleItemUpdated = (item: ThreadItem): void => {
-  switch (item.item_type) {
+  switch (item.type) {
     case "todo_list": {
       console.log(`Todo:`);
       for (const todo of item.items) {
@@ -60,7 +56,7 @@ const handleEvent = (event: ThreadEvent): void => {
       break;
     case "turn.completed":
       console.log(
-        `Used ${event.usage.input_tokens} input tokens, ${event.usage.cached_input_tokens} cached input tokens, ${event.usage.output_tokens} output tokens.`,
+        `Used ${event.usage.input_tokens} input tokens, ${event.usage.cached_input_tokens} cached input tokens, ${event.usage.cache_write_input_tokens} cache write input tokens, ${event.usage.output_tokens} output tokens, ${event.usage.reasoning_output_tokens} reasoning output tokens.`,
       );
       break;
     case "turn.failed":

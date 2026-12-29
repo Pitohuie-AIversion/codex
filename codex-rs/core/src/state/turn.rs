@@ -1,115 +1,208 @@
-//! Turn-scoped state and active turn metadata scaffolding.
+//! Request waiters and accounting shared by one execution.
 
-use indexmap::IndexMap;
 use std::collections::HashMap;
 use std::sync::Arc;
-use tokio::sync::Mutex;
-use tokio::task::AbortHandle;
+use std::sync::Mutex as SyncMutex;
+use std::sync::PoisonError;
+use std::sync::Weak;
 
-use codex_protocol::models::ResponseInputItem;
+use codex_protocol::dynamic_tools::DynamicToolCallResult;
+use codex_rmcp_client::ElicitationResponse;
+use rmcp::model::RequestId;
 use tokio::sync::oneshot;
 
-use crate::protocol::ReviewDecision;
-use crate::tasks::SessionTask;
-
-/// Metadata about the currently running turn.
-pub(crate) struct ActiveTurn {
-    pub(crate) tasks: IndexMap<String, RunningTask>,
-    pub(crate) turn_state: Arc<Mutex<TurnState>>,
-}
-
-impl Default for ActiveTurn {
-    fn default() -> Self {
-        Self {
-            tasks: IndexMap::new(),
-            turn_state: Arc::new(Mutex::new(TurnState::default())),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum TaskKind {
-    Regular,
-    Review,
-    Compact,
-}
-
-#[derive(Clone)]
-pub(crate) struct RunningTask {
-    pub(crate) handle: AbortHandle,
-    pub(crate) kind: TaskKind,
-    pub(crate) task: Arc<dyn SessionTask>,
-}
-
-impl ActiveTurn {
-    pub(crate) fn add_task(&mut self, sub_id: String, task: RunningTask) {
-        self.tasks.insert(sub_id, task);
-    }
-
-    pub(crate) fn remove_task(&mut self, sub_id: &str) -> bool {
-        self.tasks.swap_remove(sub_id);
-        self.tasks.is_empty()
-    }
-
-    pub(crate) fn drain_tasks(&mut self) -> IndexMap<String, RunningTask> {
-        std::mem::take(&mut self.tasks)
-    }
-}
+use super::TurnTokenUsage;
+use crate::elicitation::PauseGuard;
+use crate::session::command_approval::CommandApproval;
+use crate::session::step_context::StepContext;
+use crate::session::turn_context::TurnContext;
+use codex_protocol::protocol::Event;
+use codex_protocol::protocol::EventMsg;
+use codex_protocol::protocol::ReviewDecision;
+use codex_protocol::protocol::TokenUsage;
 
 /// Mutable state for a single turn.
 #[derive(Default)]
 pub(crate) struct TurnState {
-    pending_approvals: HashMap<String, oneshot::Sender<ReviewDecision>>,
-    pending_input: Vec<ResponseInputItem>,
+    pending_approvals: Arc<PendingApprovals>,
+    pending_elicitations: HashMap<(String, RequestId), oneshot::Sender<ElicitationResponse>>,
+    pending_dynamic_tools: HashMap<String, oneshot::Sender<DynamicToolCallResult>>,
+    pub(crate) tool_calls: u64,
+    pub(crate) has_memory_citation: bool,
+    pub(crate) token_usage_at_turn_start: TokenUsage,
+    pub(crate) token_usage_by_model: TurnTokenUsage,
+    /// The last step captured for execution or selected from a speculative fallback.
+    /// Remains absent until a step is captured; standalone local compaction has no step.
+    pub(crate) last_known_step_context: Option<Arc<StepContext>>,
+}
+
+pub(crate) struct PendingApproval {
+    pub(crate) command: CommandApproval,
+    pub(crate) sender: oneshot::Sender<(ReviewDecision, CommandApproval)>,
+    pub(crate) kind: codex_protocol::approvals::ExecApprovalKind,
+    // A yielded cell can emit a prompt for its original turn while a later turn services it.
+    pub(crate) turn_id: String,
+    pub(crate) execution: Weak<codex_extension_api::ExtensionData>,
+}
+
+impl PendingApproval {
+    pub(crate) fn requested_by(&self, turn: &TurnContext) -> bool {
+        self.execution.as_ptr() == Arc::as_ptr(&turn.extension_data)
+    }
+
+    pub(crate) fn reply(self, decision: ReviewDecision) {
+        let _ = self.sender.send((decision, self.command));
+    }
+
+    pub(crate) fn validate(&self, decision: ReviewDecision) -> ReviewDecision {
+        if self.kind == codex_protocol::approvals::ExecApprovalKind::HumanCommand
+            && !matches!(
+                decision,
+                ReviewDecision::Approved | ReviewDecision::Denied { .. } | ReviewDecision::Abort
+            )
+        {
+            ReviewDecision::denied("Managed command policy requires a one-time human approval.")
+        } else {
+            decision
+        }
+    }
+}
+
+struct RegisteredApproval {
+    approval: PendingApproval,
+    _timeout_pause: Option<PauseGuard>,
+}
+
+type PendingApprovals = SyncMutex<HashMap<String, RegisteredApproval>>;
+
+/// Remove the pending approval from its original registry if the caller goes away.
+pub(crate) struct ApprovalPrompt<'a> {
+    approvals: Weak<PendingApprovals>,
+    network_events: Option<&'a async_channel::Sender<Event>>,
+    pub(crate) reply: oneshot::Receiver<(ReviewDecision, CommandApproval)>,
+    turn_id: &'a str,
+    approval_id: &'a str,
+}
+
+impl Drop for ApprovalPrompt<'_> {
+    fn drop(&mut self) {
+        self.reply.close();
+        if let Some(approvals) = self.approvals.upgrade() {
+            let mut approvals = approvals.lock().unwrap_or_else(PoisonError::into_inner);
+            // A retry can already have a live waiter under the same command ID.
+            if approvals
+                .get(self.approval_id)
+                .is_some_and(|entry| entry.approval.sender.is_closed())
+            {
+                approvals.remove(self.approval_id);
+            }
+        }
+        // The session channel is unbounded. Enqueue resolution before a same-host waiter can prompt.
+        let Some(events) = self.network_events else {
+            return;
+        };
+        let _ = events.try_send(Event {
+            id: self.turn_id.to_owned(),
+            msg: EventMsg::NetworkApprovalResolved {
+                approval_id: self.approval_id.to_owned(),
+            },
+        });
+    }
 }
 
 impl TurnState {
+    pub(crate) fn track_prompt<'a>(
+        &self,
+        network_events: Option<&'a async_channel::Sender<Event>>,
+        reply: oneshot::Receiver<(ReviewDecision, CommandApproval)>,
+        turn_id: &'a str,
+        approval_id: &'a str,
+    ) -> ApprovalPrompt<'a> {
+        ApprovalPrompt {
+            approvals: Arc::downgrade(&self.pending_approvals),
+            network_events,
+            reply,
+            turn_id,
+            approval_id,
+        }
+    }
+
     pub(crate) fn insert_pending_approval(
         &mut self,
         key: String,
-        tx: oneshot::Sender<ReviewDecision>,
-    ) -> Option<oneshot::Sender<ReviewDecision>> {
-        self.pending_approvals.insert(key, tx)
+        approval: PendingApproval,
+        timeout_pause: Option<PauseGuard>,
+    ) -> Option<PendingApproval> {
+        self.pending_approvals
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(
+                key,
+                RegisteredApproval {
+                    approval,
+                    _timeout_pause: timeout_pause,
+                },
+            )
+            .map(|entry| entry.approval)
     }
 
-    pub(crate) fn remove_pending_approval(
+    pub(super) fn remove_pending_approval(
         &mut self,
         key: &str,
-    ) -> Option<oneshot::Sender<ReviewDecision>> {
-        self.pending_approvals.remove(key)
-    }
-
-    pub(crate) fn clear_pending(&mut self) {
-        self.pending_approvals.clear();
-        self.pending_input.clear();
-    }
-
-    pub(crate) fn push_pending_input(&mut self, input: ResponseInputItem) {
-        self.pending_input.push(input);
-    }
-
-    pub(crate) fn take_pending_input(&mut self) -> Vec<ResponseInputItem> {
-        if self.pending_input.is_empty() {
-            Vec::with_capacity(0)
-        } else {
-            let mut ret = Vec::new();
-            std::mem::swap(&mut ret, &mut self.pending_input);
-            ret
+        expected_turn_id: Option<&str>,
+    ) -> Option<PendingApproval> {
+        let mut approvals = self
+            .pending_approvals
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(expected) = expected_turn_id
+            && approvals.get(key)?.approval.turn_id != expected
+        {
+            return None;
         }
-    }
-}
-
-impl ActiveTurn {
-    /// Clear any pending approvals and input buffered for the current turn.
-    pub(crate) async fn clear_pending(&self) {
-        let mut ts = self.turn_state.lock().await;
-        ts.clear_pending();
+        approvals.remove(key).map(|entry| entry.approval)
     }
 
-    /// Best-effort, non-blocking variant for synchronous contexts (Drop/interrupt).
-    pub(crate) fn try_clear_pending_sync(&self) {
-        if let Ok(mut ts) = self.turn_state.try_lock() {
-            ts.clear_pending();
-        }
+    pub(crate) fn clear_pending_waiters(&mut self) {
+        self.pending_approvals
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        self.pending_elicitations.clear();
+        self.pending_dynamic_tools.clear();
+    }
+
+    pub(crate) fn insert_pending_elicitation(
+        &mut self,
+        server_name: String,
+        request_id: RequestId,
+        tx: oneshot::Sender<ElicitationResponse>,
+    ) -> Option<oneshot::Sender<ElicitationResponse>> {
+        self.pending_elicitations
+            .insert((server_name, request_id), tx)
+    }
+
+    pub(crate) fn remove_pending_elicitation(
+        &mut self,
+        server_name: &str,
+        request_id: &RequestId,
+    ) -> Option<oneshot::Sender<ElicitationResponse>> {
+        self.pending_elicitations
+            .remove(&(server_name.to_string(), request_id.clone()))
+    }
+
+    pub(crate) fn insert_pending_dynamic_tool(
+        &mut self,
+        key: String,
+        tx: oneshot::Sender<DynamicToolCallResult>,
+    ) -> Option<oneshot::Sender<DynamicToolCallResult>> {
+        self.pending_dynamic_tools.insert(key, tx)
+    }
+
+    pub(crate) fn remove_pending_dynamic_tool(
+        &mut self,
+        key: &str,
+    ) -> Option<oneshot::Sender<DynamicToolCallResult>> {
+        self.pending_dynamic_tools.remove(key)
     }
 }
